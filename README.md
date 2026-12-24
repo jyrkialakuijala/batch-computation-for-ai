@@ -1,0 +1,60 @@
+# Batch
+
+Batch will run the computations of people and AI agents on one Linux workstation and a few helper computers, without
+letting them take the workstation down.
+
+> **Status: design only.** There is no code yet, and nothing to install. The commands below show how it is meant to
+> work. The name may change, because `batch` is already a command on many Linux systems.
+
+## The idea
+
+An experiment is an ordinary program that handles one item and exits:
+
+```
+batch map --items items.txt -- ./generate --seed {}
+```
+
+Batch runs as many items at once as the computers can carry, and collects the results in one table. The program needs
+no library, and still runs by hand.
+
+- **The computer survives.** Every job has a memory cap enforced by the kernel, and all caps together fit in memory.
+- **The newest question comes first.** Old experiments fade when a better idea arrives.
+- **The most precious project gets most of the machine.** Small jobs of others fill the gaps.
+- **Helpers first.** Work that fits on another computer goes there, so that the workstation stays free.
+- **Agents wait cheaply.** They get short digests, can look at partial results, and can stop an experiment early.
+- **You stay in charge.** A timeline shows the past day and the next three, and lets you stop or promote work.
+
+## A typical session, as planned
+
+```
+batch map --items items.txt -- ./generate --seed {}   # start an experiment
+batch wait generate --done 50                         # return when 50 items are finished
+batch peek generate                                   # look at the results so far
+batch update --rerun generate target/release/generate # compare a new version on the same items
+batch stop generate --reason "no longer relevant"     # stop, and keep the results
+```
+
+## Documents
+
+| Document | Read it for |
+|---|---|
+| [INTRODUCTION.md](INTRODUCTION.md) | Why this exists, what it is not, and what makes it hard |
+| [DESIGN.md](DESIGN.md) | How it will work, the order of building it, and the open questions |
+
+## Plan
+
+1. **Guardian:** the service, memory caps, project shares, and the basic commands
+2. **Fast iteration:** replacing programs, comparing versions, checkpoints
+3. **Helpers:** other computers, over SSH
+4. **Visibility:** the timeline, in the terminal and in the browser
+5. **Elasticity:** jobs that grow and shrink while they run
+6. **Learning:** better predictions of time, memory and results
+
+## Taking part
+
+The most useful contribution now is criticism of the design, above all of its open questions (section 14 of
+[DESIGN.md](DESIGN.md)).
+
+## Licence
+
+Apache 2.0, see [LICENSE](LICENSE).
