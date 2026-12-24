@@ -2,7 +2,7 @@
 
 Status: design only, no code yet. Licence: Apache 2.0. Language: Rust. Platform: Linux with cgroup v2 and systemd;
 helpers may also be Macs.
-`batch` is a working name (see "Open questions").
+`batch` is a working name (see "Open questions"). Revision 2, 2026-12-24. Where the documents differ, this one decides.
 
 ## 1. Purpose
 
@@ -20,10 +20,11 @@ that:
 | Word | Meaning |
 |---|---|
 | Item | One input, handled by one process |
-| Batch | A program and its list of items, submitted together with `batch map` |
-| Job | What the service starts and limits: one item of a batch, or one `batch run` command |
-| Experiment | A named series of batches that ask the same question |
-| Generation | One round of an experiment. The newest matters most |
+| Job | What the service starts and limits: one item, or one `batch run` command |
+| Attempt | One try at a job. Attempts are numbered from 1 |
+| Experiment | A named question, asked in one or more generations |
+| Generation | One program version applied to one list of items. The newest matters most |
+| Batch | The work of one generation, as submitted with `batch map`. Added items join the same batch |
 | Pool | The resources of a computer that jobs may use |
 | Reserve | The rest, kept free for people, agents and the operating system |
 | Cap | A limit that the kernel enforces |
@@ -43,13 +44,26 @@ crashed and took all agent sessions with it. Two mechanisms matter:
 
 | Not | Meaning | Instead |
 |---|---|---|
-| A cluster manager | One main computer and a few helpers (section 9). No shared file system, no containers, Linux only, except on some helpers (section 9.4) | A cluster scheduler |
+| A cluster manager | One main computer and a few helpers (section 9). No shared file system, no containers, Linux only, except on some later helpers ([LATER.md](LATER.md)) | A cluster scheduler |
 | A workflow engine | No dependencies between jobs and no workflow language | A script or agent calls `wait`, then submits the next step |
 | A security boundary | Limits stop accidents, not hostile programs. All clients have the same rights | Separate accounts or virtual machines |
 | An experiment designer | It stores results and counts comparisons. It does not choose experiments, judge them or call AI models | The agent or the human |
 | A service manager | Only work that ends. No servers, no timed tasks | systemd |
 
 Hosting agent sessions would be an exception to the last row (see section 14).
+
+### What exists already
+
+| Tool | What it already does | What is missing for this purpose |
+|---|---|---|
+| `systemd-run`, slices | Hard caps for single commands | A queue, shares, results |
+| Slurm, HTCondor | Queues, caps, fair shares, many computers | Works from limits that users declare; built for administered clusters, not for a desktop with agents |
+| GNU parallel | One process per item, resuming, remote computers over SSH | One caller at a time: nothing is shared between agents |
+| Snakemake, Nextflow | Dependencies, skipping finished work | Protection of the desktop, priority between projects |
+| HyperQueue, pueue | Light queues, written in Rust | Learned memory caps, generations, containment of unsubmitted work |
+
+New here is the combination: containing work that nobody submitted, learning limits instead of asking for them, and
+letting old generations fade.
 
 ## 2. Writing an experiment
 
@@ -61,7 +75,8 @@ batch map --items items.txt -- ./generate --seed {}
 
 Each line of `items.txt` is one item and replaces `{}`. Each item runs as its own process. The program handles its item
 and exits. The item is passed as it is, without a shell, so spaces and quotes in it are safe. The service provides
-everything else, with no code in the experiment:
+everything else, with no code in the experiment. For several parameters, separate them with tabs and use `{1}`, `{2}`
+and so on:
 
 | Property | How the service provides it |
 |---|---|
@@ -83,19 +98,26 @@ To report results, the program prints a line on stderr with any keys it likes:
 1. **The program also runs without the service.** `@batch` lines are then just text, and every `BATCH_` variable is
    optional.
 2. **Nothing has to be declared.** The project defaults to the enclosing repository, the experiment to the program's
-   name, threads to 1, and memory to a learned value.
+   name (for `python3 sweep.py` and other interpreters, the script's name), threads to 1, and memory to a learned value.
+   `--experiment NAME` sets another name.
 3. **Every item has its own output directory**, `$BATCH_OUTPUT`. It appears under its final name only when the item
    succeeds, so half-written results are never mistaken for finished ones.
 4. **The adaptive interface (section 4) is for special cases only.**
 
 ### 2.3 A single command
 
-`batch run -- ./train --config a.toml` behaves like the command itself: same output, same exit code. While it waits in
-the queue it says so on stderr. An interrupt from the keyboard stops the job, but a terminal that disappears does not.
+`batch run -- ./train --config a.toml` behaves like the command itself: same output, same exit code. It first prints its
+job id on stderr, and says there when it waits in the queue.
 
-**A single command is not run twice by surprise.** It may have effects that must not be repeated, so it is restarted
-after a crash or a memory failure only if it was submitted with `--restartable`. Items of `batch map` are always
-treated as restartable.
+- **The job does not depend on the client.** Ctrl-C at a terminal stops the job. If the client disappears in any other
+  way, such as a closed terminal or an agent's time limit, the job continues.
+- **Repeating a command does not start it twice.** If the same session submits the same command in the same directory
+  while the first is still queued or running, the client attaches to the existing job and says so. `--new` starts a
+  second one.
+- **A job is not run twice by surprise.** A single command may have effects that must not be repeated, so it is
+  restarted only if it was submitted with `--restartable`. Items of `batch map` are always treated as restartable.
+- **Jobs do not submit jobs.** A job that calls `batch run`, `map` or `wait` gets an error that says why. Otherwise all
+  places could fill with jobs that wait for their own children.
 
 ### 2.4 Which form to use
 
@@ -108,14 +130,41 @@ treated as restartable.
 
 ### 2.5 Results
 
-- Each batch has one results file with a row per item: the item, the reported keys, program version, input hashes,
-  computer, exit status, CPU time, elapsed time and peak memory. Small results belong here, not in many small files.
+- Each batch has one results file with a row per item: the item, the reported keys, and what the service knows: job,
+  generation, attempt, submitter, times of submission, start and end (UTC), program version, input hashes, computer,
+  exit status, cause of failure, CPU time, elapsed time and peak memory.
+- The service's own columns start with `batch_`. Programs may not report keys that start with it, or the protocol keys
+  of section 4.1.
+- One item may report up to 64 keys. A repeated key keeps its last value and a thinned history. Anything beyond the
+  limit is dropped, and the digest says so once.
 - An item's identity is its text (plus an occurrence number for repeated lines), not its position in the file.
 - `$BATCH_SEED` is derived from the item's identity, so that it is the same in every version of the program.
-- An item may run twice after a crash. Output is published by rename, so only one result counts. Effects outside
-  `$BATCH_OUTPUT` are the program's own responsibility.
+- An item may run twice, but **only one attempt counts**: the first one that the main computer's journal records as
+  complete (section 8.1). Effects outside `$BATCH_OUTPUT` are the program's own responsibility.
 - An experiment that compares by `score` declares its direction with `--maximize score` or `--minimize score`. A score
   that is not a number counts as a failure. Without a direction, scores are shown but not called better or worse.
+
+### 2.6 Where things are stored
+
+```
+<root>/<project>/<experiment>/g<generation>/results
+<root>/<project>/<experiment>/g<generation>/<item key>/a<attempt>/{output,state,log,about}
+```
+
+The item key is a hash of the item's identity. `about` names the item, job, version and computer, so that a file can be
+traced back without the service.
+
+| Record | Kept | Deleted first when disk is short |
+|---|---|---|
+| Scratch files | Until the attempt ends | - |
+| Checkpoints | Until the job completes | 1. those of faded generations |
+| Outputs of failed attempts | 7 days | 2. |
+| Logs | 30 days, with a size limit | 3. |
+| Program versions and declared inputs | While a job or a kept result refers to them | 4. unreferenced ones |
+| Outputs of finished items | Until a human or agent deletes them | Never automatically |
+| Results files, journal of past jobs, old plans | Always, compacted | Never automatically |
+
+`--keep` protects every record of a batch.
 
 ## 3. Parts
 
@@ -131,6 +180,12 @@ treated as restartable.
 the viewer, and runs in tests over thousands of simulated days. Keeping it pure is the one structural decision that is
 hard to add later.
 
+`batchd` is one program with two roles, main and helper. Everything that touches the kernel is behind one interface, so
+that another operating system needs a new implementation of that interface and nothing else.
+
+**Scale.** The design aims at 1,000,000 queued items and 100,000 items in one batch. The scheduler therefore works on
+batches and draws items from a fixed shuffled order, and its cost per decision does not grow with the number of items.
+
 ## 4. The adaptive interface
 
 One grammar everywhere: `key=value`, with plain numbers in unprefixed SI units (seconds) and bytes. No library is
@@ -142,9 +197,9 @@ needed.
 |---|---|
 | `done`, `total` | Finished and total work items inside this job |
 | `memory_min`, `memory_want` | Least memory that works, and the most that is useful |
-| `grant` | "I have adapted to this grant" |
+| `revision` | "I have adapted to this revision of the control file" |
 | `checkpoint` | "This checkpoint is safely on disk" |
-| anything else | A result, stored in the results file |
+| anything else | A result, stored in the results file. Names use `a-z`, `0-9` and `_` |
 
 A line starts with `@batch` and is written with one `write` of at most 4096 bytes. Long jobs report about once every
 60 s. Jobs report facts; the system estimates the remaining time.
@@ -154,7 +209,7 @@ A line starts with `@batch` and is written with one `write` of at most 4096 byte
 Its path is in `$BATCH_CONTROL`:
 
 ```
-grant=7
+revision=7
 cores=8
 cores_used=7.6
 memory=12000000000
@@ -168,7 +223,8 @@ stop=0
 
 - It holds **current state, not messages**. A job that misses updates still reads the right values.
 - It is replaced atomically by rename, so a job reopens it by path at each read. Unknown keys are ignored.
-- `grant` increases only when a granted limit changes, not when a measured value does.
+- `revision` increases only when a granted limit changes, not when a measured value does. `cores`, `memory`, `vram` and
+  `disk` are grants, not caps.
 - `checkpoint=5` means "have at least checkpoint 5 saved". `stop=1` means "save your state and exit".
 
 ### 4.3 Environment
@@ -199,15 +255,23 @@ Reports from jobs are advisory. The kernel's measurements decide.
 ### 5.1 Limits
 
 - Each job runs in its own control group with a **hard memory cap** and no swap. Polling cannot catch a job that
-  allocates gigabytes per second, so the cap is always in place.
-- **The hard caps of all running jobs, and of the contained group (5.4), fit in the pool together.** Even if every job
-  reaches its cap at once, the computer survives.
+  allocates gigabytes per second, so the cap is always in place. When it is reached, the whole job is killed
+  (`memory.oom.group`), never only one of its processes.
+- **The hard caps of all running jobs, and of the contained group (5.4), fit in the pool together.**
+- **Admission also checks what is measured.** A job starts only if the memory that is really free covers its cap, since
+  memory can stay occupied after a job has ended.
+- Each job has its own `/tmp` and `/dev/shm`, removed when it ends. Files there are held in memory and would otherwise
+  outlive the job.
 - The memory grant is about 10 % below the hard cap, so that a small overshoot is not fatal.
+- **Needed memory** means memory that the kernel cannot reclaim: anonymous, shared and kernel memory. File cache is not
+  counted, neither in learning nor in the reported peak, because it would make every job that reads files look as if it
+  needed its whole cap.
 - CPU affinity makes `nproc` report the granted number. A process can undo its affinity, so the kernel's cpuset
   controller or a CPU quota backs it. The number of processes in a job is limited too.
 - Jobs have a lower disk I/O weight than the desktop and the agents, where the kernel and the drive support it.
-- Log files have a size limit, and scratch space, outputs and checkpoints count against a disk budget. No job starts
-  when free disk space is below the reserve.
+- **Disk.** File system quotas limit each job where they are available. Elsewhere, free space is checked every second,
+  and when it falls below the reserve, the job that writes fastest is stopped. The service's own files have space
+  allocated in advance, so a full disk cannot damage the queue. No job starts below the reserve.
 - **GPU:** one job at a time at first. The kernel's device memory controller does not cover every driver, so a VRAM cap
   cannot be assumed. Several GPU jobs at once require learned VRAM needs with a margin.
 
@@ -222,39 +286,72 @@ Reports from jobs are advisory. The kernel's measurements decide.
 
 ### 5.3 When a job does not comply
 
-For most jobs the cap is all there is. An adaptive job whose grant shrinks gets these steps:
-
-1. New grant and a grace period (initially 10 s).
-2. Restricted CPU time.
-3. `stop=1`.
-4. `SIGTERM`, then the whole control group is killed.
+For most jobs the cap is all there is. An adaptive job whose grant shrinks gets a grace period (initially 10 s), then
+restricted CPU time, and is then stopped as in 5.5.
 
 Each program has an **obedience score**: a leaky integrator of its overshoot. Obedient programs get narrow margins;
-unruly ones get wide margins and are stopped first.
-
-Two measurement traps: reclaimable file pages are not disobedience, and `free()` may not return memory to the
-operating system until the job calls something like `malloc_trim`.
+unruly ones get wide margins and are stopped first. `free()` may not return memory to the operating system until the job
+calls something like `malloc_trim`, so an obedient job can look unruly.
 
 ### 5.4 Commands that were not submitted
 
-A hook places the shell commands of all agents in **one shared, capped control group** with a fixed budget taken from
-the pool. Separate caps per session would add up to more than the machine. When the group runs out of memory, a process
-in it dies, never an agent, because agents run outside it. The agent is told how to submit properly. Commands are
-contained, not refused, because refusals cost retries and tokens.
+This protects the computer from day one, before any experiment has been changed. Agent sessions, and only they, run
+their shell commands through a small wrapper:
 
-Work done by other daemons, such as a container engine or a local model server, escapes all these caps. Such daemons
-need a limit of their own, which is subtracted from the pool.
+1. The agent's tool hook replaces `command` by `batch-contain command`. For an agent without hooks, its shell is
+   replaced by the wrapper.
+2. The wrapper asks the service to place it in the contained group, then becomes the command. It adds less than 0.01 s.
+3. If the service does not answer, the wrapper enters the group directly. The group and its cap exist without the
+   service. If that fails too, the command is refused with an explanation.
 
-### 5.5 Failures and retries
+**The group.** All sessions share one hard cap, taken from the pool, because separate budgets would add up to more than
+the machine. Each session has its own group inside it, limited to half of the budget, so that one runaway command
+cannot use it all. When memory runs out, the session whose group was killed is the one that is told, with the cap, the
+memory used and the `batch` command to use instead. Agents run outside the group and survive.
 
-| Outcome | Response |
-|---|---|
-| Killed at the memory cap | If restartable, retry with twice the cap, at most three times and within the project's limit. The rest of the batch learns from it |
-| Exit code 75 ("stopped early, run me again") | Run again, but only if `done` or `checkpoint` advanced; otherwise a failure |
-| Stopped by the system, or lost in a crash | Return to the queue if restartable; otherwise report it as interrupted |
-| Needs more than any computer has | Refused at submission, or failed with that reason |
-| Any other error | Failure, no retry |
-| Killed on request | Never restarted |
+**What escapes.** Work done by other daemons, such as a container engine or a local model server. They need limits of
+their own, which are subtracted from the pool. The survival test includes a command that tries to escape.
+
+### 5.5 How a job ends, and what happens next
+
+**Ending a job** always concerns its whole control group, so no child process can remain:
+
+- **Stop:** `stop=1` in the control file and `SIGTERM` to every process, a grace period (30 s unless set at
+  submission), then the kernel kills the group. Unpublished output is discarded; checkpoints are kept.
+- **Kill:** the kernel kills the group at once.
+
+**The one table of outcomes.** Other sections refer to it, and `batch-core` implements it as one function. "Requeue"
+applies only to restartable jobs; others are reported as failed with the cause.
+
+| Cause | Recognized by | Then |
+|---|---|---|
+| `ok` | Exit code 0 | Complete |
+| `error` | Any other exit code or signal | Failed, no retry |
+| `memory_cap` | The control group's own `oom_kill` count | Requeue with twice the cap, at most three times and within the project's limit. The rest of the batch learns from it |
+| `stopped_early` | Exit code 75 | Requeue if `done` or `checkpoint` advanced; otherwise failed |
+| `needs_room` | The service stopped it for the reserve, a reservation or another project | Requeue |
+| `superseded` | The service stopped it for a newer generation | Dropped, and listed as such |
+| `disobedient` | The steps of 5.3 | Requeue once, not adaptive |
+| `disk` | The service stopped it for disk space | Failed |
+| `lost` | A crash, a reboot or a silent helper | Requeue |
+| `too_large` | Needs more than any computer has | Refused at submission, or failed |
+| `on_request` | `stop` or `kill` | Not restarted. After `stop`, `resume` continues it |
+
+A requeued attempt that the service itself ended does not count against the three memory retries.
+
+### 5.6 Protecting the desktop and the agents
+
+The caps protect the computer only while everything outside the pool stays within the reserve. People and agents have
+no cap, so three things guard that boundary:
+
+1. **The kernel protects their memory.** The control groups of the desktop and the agents are guaranteed the reserve
+   (`memory.min`).
+2. **The service watches memory pressure** in those groups and reacts within about 1 s: it starts nothing, then stops
+   restartable jobs, those that lose the least work first, until the pressure is gone.
+3. **If memory still runs out,** jobs are marked as the kernel's first victims, before anything of the desktop.
+
+`systemd-oomd` kills whole control groups. The groups of jobs and contained commands therefore lie outside the user's
+session, where it does not act on them, and agent sessions are marked as ones to avoid.
 
 ## 6. Scheduling
 
@@ -274,8 +371,10 @@ job_cores_max = 2
 
 - A project is charged for its **largest** share of any resource (dominant resource fairness), measured as a leaky
   average with a time constant of 3600 s. An idle project therefore builds up no lasting credit.
-- Unused share is lent out. Cores can be lent freely. Memory is lent only to adaptive or restartable
-  jobs, which includes every `batch map`.
+- Unused share is lent out. Cores can be lent freely. Memory is lent only to adaptive or restartable jobs,
+  which includes every `batch map`. When the owner has work that could start, borrowers get no new memory, and their
+  restartable jobs are stopped as needed, those that lose the least work first.
+- A project has a limit on queued items (initially 1,000,000). A submission beyond it is refused with the current count.
 
 ### 6.2 Interactive reserve
 
@@ -284,23 +383,33 @@ works at needs only a small reserve for its operating system.
 
 - **Cores** are reserved as whole physical cores, since two hardware threads of one core compete: 2 of 16 cores, for
   example. They are lent while the user is away and taken back at the first sign of activity.
-- **Memory** is the larger of 10 % and measured interactive use plus a margin. It is never lent.
+- **Memory** is the larger of 10 % and measured interactive use plus a margin. It is never lent. Section 5.6 says what
+  happens when interactive use grows beyond it.
 
-### 6.3 Order within a project
+### 6.3 Order of work
 
-1. **Newest generation first.** Each newer generation halves the weight of the older ones. Relevance decays by
-   generations, not by hours.
-2. **Between batches: the smallest size × expected time first**, so that small work starts early and fills gaps.
-3. **Within a batch: shuffled order**, the same in every generation. Smallest-first is not used here, because it would
-   make partial results unrepresentative.
-4. **Large jobs do not starve.** A waiting large job gets a reserved start time, and smaller jobs may pass it only if
-   they are expected to finish before then (backfilling). A job that overruns into the reservation is stopped.
+**Between experiments of a project:** the one with the newest generation gets half of the project's share, and all
+others divide the rest equally. New ideas are fast, and a stream of them from one agent cannot starve everyone else.
 
-**What makes a new generation:** submitting the experiment again with a changed program, or `update --rerun` (7.1).
-Adding items extends the current generation and runs only the new items.
+**Within an experiment:** each newer generation halves the weight of the older ones. Relevance decays by generations,
+not by hours. A new generation comes from submitting the experiment again with a changed program, or from
+`update --rerun` (7.1). Adding items extends the current generation and runs only the new ones.
 
-Jobs of old generations are the first to be stopped unless nearly done; interrupted ones are dropped; very old queued
-ones expire, visibly, with their command lines kept. `--keep` exempts baselines and important runs from all of this.
+**Within a batch:** shuffled order, the same in every generation. Smallest-first is not used here, because it would make
+partial results unrepresentative.
+
+**Filling gaps:** when the next job in this order does not fit, smaller and shorter jobs may start.
+
+**Large jobs do not starve.** A job that does not fit gets a reservation: a computer and a predicted start time.
+
+- Reservations hold across all projects, and newer generations do not cancel them. Each project has at most one.
+- A job may start in the gap only if a cautious prediction (the 90 % quantile) says it ends in time. Jobs without a
+  prediction may not.
+- **A job is never stopped because our prediction was wrong.** The reservation moves instead, and no more jobs are
+  let into the gap until the large job has started. Its wait is thus bounded by the jobs already running.
+
+Jobs of old generations are the first to be stopped unless nearly done. Very old queued ones expire, visibly, with
+their command lines kept; `resume` brings them back. `--keep` exempts baselines and important runs from all of this.
 
 ### 6.4 How many jobs at once
 
@@ -310,7 +419,7 @@ jobs when total progress no longer rises, for example because memory bandwidth i
 
 Illustration for 16 physical cores with 32 hardware threads, with a pool of 28 threads and 100e9 bytes:
 
-| Project | Jobs | Each | Total |
+| Project | Jobs | Each (hard cap) | Total |
 |---|---|---|---|
 | precious | 5 | 5 threads, 17e9 bytes | 25 threads, 85e9 bytes |
 | others | 3 | 1 thread, 3e9 bytes | 3 threads, 9e9 bytes |
@@ -365,14 +474,16 @@ rows=/data/batch/4812/results
   for the final count of better items. Shuffled order makes this prediction possible. Here even the high end is far
   below half of 200, so the remaining items cannot be expected to change the answer.
 - **The range is cautious.** Finished items are not quite a fair sample, because slow ones are missing. Items that have
-  started but not finished therefore count as unknown, in both directions.
+  started but not finished, and failed ones, therefore count as unknown, in both directions.
+- **The numbers above only illustrate.** The method is not chosen yet (section 14), and no range is shown before a
+  simulation confirms that it is right as often as it claims, also under repeated looks.
 - **It shows what is missing:** items still running, failed or timed out, since slow items may differ from quick ones.
 - **One long computation** has no items. It prints `score` repeatedly, and `peek` returns a thinned curve over time.
 - **No polling.** `wait --done 50` returns when 50 items are finished, or earlier if the batch fails or ends.
 - **The question is optional.** `--question` stores one sentence at submission. It reminds an agent that has lost its
   context what the experiment was for, and tells a human the same.
-- **A mistaken stop is cheap.** `stop` keeps all results, and the experiment can be continued later. Agents should use
-  `stop`, not `kill`.
+- **A mistaken stop is cheap.** `stop` keeps all results, and `batch resume generate` continues with the unfinished
+  items. Agents should use `stop`, not `kill`.
 - **The record stays honest.** Results are marked as stopped early, with the reason and the number of looks. The
   predicted range must stay valid under repeated looks; until it does, the digest shows only the counts.
 - **Protected work.** `stop` refuses work marked `--keep` unless `--force` is given.
@@ -411,6 +522,7 @@ Only the second can be compared with the old version, because a comparison needs
 
 - **Trial:** one item runs first. The rest are released at its first success or after 60 s without failure, so that a
   long item does not block the batch. If it fails, the rest are held and the agent gets one message.
+  `resume` releases them.
 - Every result records its version, and digests state any mix of versions.
 - Scripts, configuration and data can still change while work is queued. Files declared with `--input` are copied
   at submission, updated together with the binary, and their hashes are recorded with the results. Undeclared
@@ -423,7 +535,9 @@ Only the second can be compared with the old version, because a comparison needs
   The job continues from `$BATCH_STATE`, or starts from the beginning if it is empty. It saves its own state, including
   any random generator state.
 - A save goes to a temporary file, then `fsync`, then rename. The previous checkpoint is kept.
-- The interval follows Young's formula, `sqrt(2 × save time × mean time between interruptions)`, with learned inputs.
+- The interval follows Young's formula, `sqrt(2 × save time × mean time between failures)`. Only unannounced failures
+  count: crashes, power loss, memory kills, lost helpers. When the service itself stops a job, it asks for a checkpoint
+  first. The formula holds while a save is much shorter than the time between failures.
 - A checkpoint carries a fingerprint of program, arguments and inputs. A mismatch refuses to resume.
 - Saves are staggered. Obsolete checkpoints are the first files deleted when disk space is short.
 
@@ -433,17 +547,35 @@ When something must be stopped, the system prefers the job that loses the least 
 
 - A system service, started at boot, running jobs as the user. It does not depend on a desktop or a terminal.
   A user service with "linger" is the alternative without administrator rights, with weaker isolation.
-- The queue is on disk and survives a crash or reboot.
 - **If the service crashes, jobs continue.** The kernel holds their caps, and the restarted service finds them through
   their control groups. Jobs write to files, not pipes, because a broken pipe would kill them.
-- **If the service is down, clients say so and fail.** They never start the work uncapped instead.
-- **No crash loops.** Jobs that were running when the machine went down return one at a time with tighter caps.
+- **If the service fails**, systemd restarts it, with growing pauses. After five failures within 600 s it stays down and
+  sends the human one notification. Running jobs keep their caps meanwhile.
+- **If the service is down, clients say so and fail.** They show its state and the command that shows its log. They
+  never start the work uncapped instead.
+- **No crash loops.** Jobs that were running when the machine went down return one at a time, with their usual caps.
 - **Secrets.** Agents' environments may contain keys. Only an allowed list of variables is stored with a job; others
   must be named explicitly, and their values are never logged.
 - The service has a fixed memory budget and protection from the out-of-memory killer.
 - GPU access must not depend on the desktop session: the account may need membership in the group that owns the device.
 - Agent sessions must not share a control group with a terminal tab or with jobs. Whether the service hosts them is open
   (section 14).
+
+### 8.1 The journal
+
+One append-only journal on the main computer is the only truth. Everything else can be rebuilt from it or checked
+against it.
+
+1. Record the intent: job, attempt, version, computer, cap.
+2. Create the control group, named after the job and attempt, with its cap.
+3. Start the process inside it.
+4. Record that it started.
+5. When it ends, record the outcome. **This one entry completes the item**, and makes its output and its results row
+   valid together. Any later attempt of the same item is discarded, wherever it ran.
+
+After a crash, the service compares control groups with the journal. A group without an intent is killed. An intent
+without a group, or a started job without an outcome, is `lost`. A damaged last entry is cut off; earlier ones carry
+checksums.
 
 ## 9. Helper computers
 
@@ -460,7 +592,7 @@ Work that fits on a helper goes there by default. The main computer stays free f
 1. **Find where the item fits**, after each computer's own reserve. Memory usually decides. It does not add up: every
    item must fit in one computer.
 2. **Prefer helpers, and among them the smallest that fits**, so that large helpers stay available for large items. A
-   large helper with nothing large waiting takes small items too. Borrowed computers (9.5) are the exception.
+   large helper with nothing large waiting takes small items too.
 3. **Use the main computer** for work that needs its GPU, for `--exclusive` timing runs, for programs that cannot be
    moved, and when helpers would delay the result noticeably. Noticeably means, initially, that the whole batch or job
    would take more than twice as long. A slow helper is fine for one item among many.
@@ -475,17 +607,28 @@ and `list` say which computer it is waiting for.
 
 ### 9.2 How it works
 
-- **The main computer owns the queue** and lends items to helpers. Helpers never talk to each other.
+- **The main computer owns the queue** and lends jobs to helpers. Helpers never talk to each other. Only restartable
+  jobs are lent.
 - **Each helper runs its own `batchd`**, with its own caps and reserve. It stays protected when the connection drops.
-- **SSH is the only connection**, always opened by the main computer. Helpers hold no key to the main computer. A key
-  that may submit work can run any program on the helper, so helpers should hold nothing private.
+- **SSH is the only connection**, always opened by the main computer. It runs one fixed command, `batchd --stdio`, and
+  everything else travels as messages inside that stream. Items and arguments are never part of an SSH command, because
+  SSH passes commands to a shell. Helpers hold no key to the main computer. A key that may submit work can run any
+  program on the helper, so helpers should hold nothing private.
 - **A package** is a directory named by its hash, with the program and the files declared by `--input`. Only missing
   files are copied, and old packages are deleted when the helper's disk fills up.
 - **Results** are copied back and checked by hash before the helper deletes them.
-- **A silent helper** loses its items after a time that depends on their expected duration. They return to the queue. If
-  an item then finishes twice, the first complete result counts.
-- **If the main computer goes away**, helpers finish the items they have and keep the results until it returns.
-- Only restartable work is lent to helpers.
+
+**When a helper goes silent.** The main computer sends a heartbeat every 10 s, which renews a lease of 300 s on all jobs
+of that helper. Each side measures the lease on its own clock.
+
+| | Main computer | Helper |
+|---|---|---|
+| Within the lease | Waits, and counts the helper's memory as occupied | Continues |
+| Lease over | Requeues the jobs, and lends nothing to this helper | Stops `batch run` jobs, so that two never run at once. Items continue, because a second copy is harmless |
+| Connected again | Cancels attempts that are no longer wanted, takes complete results | Reports its jobs, memory and results |
+
+The main computer waits 60 s longer than the lease before it requeues a `batch run` job. A `kill` for a silent helper is
+delivered when it returns.
 
 ### 9.3 Different computers
 
@@ -498,66 +641,10 @@ and `list` say which computer it is waiting for.
   computer, or after repeated items have shown that the results agree.
 - Helpers may sleep when there is no work and be woken over the network. Idle old computers also use energy.
 
-### 9.4 Macs
+### 9.4 Later
 
-macOS has no equivalent of the kernel limits this design relies on. There are three ways to use a Mac:
-
-| Way | Suits | Protection |
-|---|---|---|
-| Linux installed directly | Intel models | Full |
-| Linux in a virtual machine of fixed memory size | Processor work on Apple silicon | Full inside it, and its size is a hard cap |
-| `batchd` running natively on macOS | GPU work on Apple silicon | Weaker: memory is measured and offenders are killed, with no hard cap |
-
-- The native way is needed because programs that use Apple's GPU interface (Metal) run on macOS itself. They must be
-  written for it: a CUDA program does not run there.
-- The weaker protection is acceptable only on a helper that nobody works at. A crash there costs a restart and some
-  repeated items, not a desktop full of agents. It runs one GPU job at a time, with a wide margin.
-- Processor and GPU share one memory on Apple silicon. `vram` is then part of `memory` and must not be counted twice.
-- The virtual machine and native work also share that memory, so the size of the virtual machine is subtracted from what
-  native jobs may use.
-
-### 9.5 Borrowing a computer from a local AI model
-
-A large helper may normally serve a local AI model. While the model runs, that computer takes **no jobs at all**. For a
-big job that fits nowhere else, Batch may borrow the whole computer:
-
-1. Wait until the model has been idle for `idle_time` without a break, initially 180 s. Check once more, then stop it. A
-   model that is answering is never interrupted.
-2. Check by measurement that its memory is free. If it is not, give up and start the model again.
-3. Run the big job alone. Other big jobs that are waiting follow directly, so that the model is reloaded only once.
-4. Start the model again and check that it answers.
-
-```toml
-[helpers.studio.resident]
-stop = "..."              # commands written by the human
-start = "..."
-ready = "..."             # succeeds when the model answers
-idle = "..."              # succeeds when no request is running or waiting
-idle_time = 180           # seconds
-loan_max = 28800          # seconds
-between_loans_min = 14400 # seconds
-```
-
-- **One idle moment is not enough.** An agent pauses between requests while it runs tools, so the model must stay idle
-  for a while. The idle check runs about once per second, and any request starts the wait again.
-- **A busy model wins.** The big job stays in the queue, and `list` and `wait` say that it is waiting for the model to
-  become idle. Only a human can force the loan.
-- **A small gap remains.** A request that arrives just as the model stops will fail, so clients must be able to retry.
-- **Batch does not manage the model.** It only runs these commands, so it remains a manager of work that ends.
-- **The model always comes back.** The helper itself records the loan on disk and restores the model after a failure, a
-  reboot or a lost connection, without waiting for the main computer.
-- **A loan has a limit.** A job expected to need longer than `loan_max` is not started without a human's consent. At the
-  limit, a job that can save a checkpoint does so and continues in a later loan; any other is stopped.
-- **Agents that use the local model do not submit computations.** Agents that use a cloud model do. The agent that waits
-  for a big job therefore never loses its own model to that job. This is a convention: agents on the local model are
-  simply not told about `batch`, and heavy commands they start anyway are contained (5.4).
-- **Agents on the local model pause during a loan.** Their sessions stay, and they continue when the model is back.
-- **Jobs do not call the local model.** If that is ever wanted, they must be able to declare it, so that a loan and such
-  a job never overlap.
-- The time to stop and reload the model counts as part of the cost of the job.
-- An ordinary big program runs in a Linux virtual machine that is started for the loan with most of the memory. A
-  program for Apple's GPU needs the native way (9.4).
-- Loans are shown on the timeline, planned ones too. A human can refuse one, or end one early.
+Macs with Apple silicon, GPU work on helpers, and borrowing a computer that normally serves a local AI model are
+described in [LATER.md](LATER.md). They build on this section and do not change it.
 
 ## 10. The API
 
@@ -569,7 +656,9 @@ A message is one `key=value` per line and ends with a blank line. A newline insi
 
 ```
 submit
-project=main
+request_id=7f3a
+submitter=agent:42
+project=precious
 program=generate
 arg=--seed
 arg={}
@@ -586,9 +675,10 @@ start_estimate=840
 
 | Verb | Effect |
 |---|---|
-| `submit` | Add a job or a batch of items. A client's request id makes retries safe |
+| `submit` | Add a job or a batch of items |
 | `update` | Replace a program's binary |
 | `stop` | Start no more items, save checkpoints and exit; results are kept and work can be continued |
+| `resume` | Continue work that was stopped, held after a trial, expired, or marked as not movable |
 | `kill` | End at once, do not restart |
 | `move` | Move to the top of the project, or run next on the whole machine |
 | `share` | Change a share for a limited time |
@@ -597,16 +687,41 @@ start_estimate=840
 | `list`, `timeline` | Current work; past and planned work |
 | `watch` | Current state, then every change |
 
-- **`wait` has a time limit**, because agents' tool calls do. At the limit it returns a partial digest.
-- **The digest is short.** It groups failures by cause, with one example and one log path for each group.
-- Error messages contain the corrected command where possible.
-- `move` and `share` are meant for humans. Agents could call them, so every intervention is logged and shown.
-- Permanent shares live only in the file.
-- Actions name an id, never a position in a list. The command line also accepts an experiment's name, which means its
-  newest generation in the current project, and prints the id it acted on.
-- `update`, `stop` and `kill` affect only the named project.
-- A client that reads too slowly is disconnected; the service never waits for it.
-- After a human kill, `wait` returns `by=human` and a reason, so that the agent does not submit the work again.
+**Retries are safe.** Every verb that changes something takes a `request_id`. A repeated id returns the first reply with
+`duplicate=1`; the same id with other content is an error. Ids are remembered for 7 days. Without an id, `submit` and
+`update --rerun` with a program and items equal to those of the newest unfinished generation return that generation, and
+`stop` and `kill` on ended work report its state.
+
+**Errors** carry a stable code, a retry hint and a corrected command where possible:
+
+```
+error=quota_items
+retry=never
+hint=Project has 1000000 queued items, the limit.
+
+```
+
+`retry` is `never`, `now` or a number of seconds. The causes in the digest are those of section 5.5.
+
+**Waiting for something is always explained.** `list` and `wait` show `waiting_for=`: memory, disk, a reservation, a
+trial, an exclusive run, or a named helper.
+
+**Names.** Actions name an id, never a position in a list. The command line also accepts an experiment's name, which
+means its newest generation in the current project, and prints the id it acted on. By name, `stop`, `kill` and `update`
+refuse work of another submitter unless `--force` is given, since two agents in one repository may use the same program.
+
+**Who did it.** Clients state `submitter=` and `by=` themselves: `batch-view` says `human`, the agent hook says
+`agent:<session>`, and the command line says `human` only at a terminal outside an agent session. This is a convention
+for honest clients, not proof. After a human kill, `wait` returns `by=human` and the reason, so that the agent does not
+submit the work again. `move` and `share` are meant for humans; every intervention is logged and shown.
+
+**For agents.** `wait` has a time limit, because their tool calls do; at the limit it returns a partial digest. The
+digest is short: it groups failures by cause, with one example and one log path for each group. The commands agents use
+often, such as `wait` and `peek`, start in less than 0.01 s; the timeline is a separate program.
+
+**Text from jobs is not trusted by terminals.** Control characters and escape sequences are shown escaped.
+
+Permanent shares live only in the file. A client that reads too slowly is disconnected; the service never waits for it.
 
 ## 11. The visualizer
 
@@ -619,7 +734,9 @@ A programme guide from 1 day in the past to 3 days in the future.
 - Blocks fill as items complete, with speed and expected finish. Stalled jobs are highlighted.
 - Memory, VRAM and disk have their own strips, with the grant as outline and the use as filling. A job with one thread
   and 60e9 bytes must not look harmless.
-- The past shows failures, kills, checkpoints, reboots and human interventions.
+- The past shows failures, kills, checkpoints, reboots and human interventions. Each kind has its own symbol, and each
+  project a label, so nothing depends on colour alone. Colour is off when `NO_COLOR` is set or the output is not a
+  terminal; then `batch timeline` prints `key=value` lines.
 - The future fades with uncertainty, computed from several hundred simulated futures.
 - **The picture is stable.** Planned blocks move only when the difference matters, not at every update.
 - Old plans are kept, to compare planned with actual.
@@ -630,49 +747,57 @@ machine for an hour. Each is previewed on the timeline first. None bypasses the 
 **What-if:** shares and imaginary jobs can be changed in the page without touching the real queue.
 
 **Connection:** a browser cannot open a Unix socket, so `batch-view` serves the page and relays messages. It listens on
-the local machine only, uses a random token in its address, rejects requests from other websites, and never relays
-`submit`.
+the local machine only, uses a random token in its address, and rejects requests from other websites. It relays only
+`list`, `timeline`, `watch`, `peek`, `stop`, `resume`, `kill`, `move` and `share`. Verbs that can start a program of the
+client's choosing, such as `submit` and `update`, are never relayed.
 
 **Terminal:** `batch timeline` shows the same plan when the desktop is dead, and every intervention is also available
 from the command line.
 
 ## 12. Testing
 
-Up to about 30 % of the effort goes into tests and benchmarks.
+Up to about 30 % of the effort goes into tests and benchmarks. The numbers are starting targets, to be revised after the
+first measurements.
 
-- **Survival test:** many jobs that each start a thread per hardware thread, allocate without limit, fill the disk and
-  ignore `stop`. The desktop stays responsive, and no agent session or innocent job dies. It runs in a virtual machine
-  until it passes there.
-- **Simplicity test:** an existing experiment becomes a `batch map` without changing its source, and still runs by hand.
-- **Service torture test:** kill `batchd` at random moments. No job is lost, counted twice or left without a cap.
-- **Checkpoint torture test:** kill at random moments, resume, compare with an uninterrupted run. Deterministic jobs
-  must match bit for bit.
-- **Helper test:** disconnect, reboot and fill up helpers at random moments. No item is lost or counted twice.
-- **Loan test:** interrupt every step of a loan, including by a power loss. The model always comes back.
-- **Simulation:** thousands of days with bursts, crashes and misbehaving jobs, using heavy-tailed durations and arrivals
-  with 1/f spectra.
-- **Replay:** recorded days under different rules. Measures: time to the first useful answer, share accuracy,
-  utilization, wasted work, prediction error.
+| Test | What it does | Passes when |
+|---|---|---|
+| Survival | Jobs start a thread per hardware thread, allocate without limit, fill the disk, the process table and `/dev/shm`, ignore `SIGTERM`, and leave children behind, while interactive use grows beyond the reserve and `systemd-oomd` is on | No agent session, desktop process or innocent job dies. In the desktop's group, memory stalls stay under 1 % of the time, and 99 % of wake-ups take less than 0.05 s |
+| Containment | An unsubmitted command allocates without limit, starts background children, and tries to leave its group | Only that session's command dies, and only that session is told |
+| Simplicity | An existing experiment becomes a `batch map` | Its source is unchanged, and it still runs by hand |
+| Service torture | `batchd` is killed at every step of section 8.1 | No job is lost, counted twice or left without a cap |
+| Checkpoint torture | Jobs are killed at random moments and resumed | Deterministic jobs match an uninterrupted run bit for bit |
+| Helpers | Helpers are disconnected, rebooted and filled up at random moments, for less and more than a lease | No item is lost or counted twice, and no `batch run` job runs twice at once |
+
+The survival and containment tests run in a virtual machine until they pass there.
+
+**Simulation:** thousands of days with bursts, crashes, vanishing helpers, floods of small jobs from one agent, and
+misbehaving jobs, using heavy-tailed durations and arrivals with 1/f spectra. **Replay:** recorded days under different
+rules.
+
+- Both compare with two simple policies: first come, first served, and the same with plain backfilling.
+- Measures: time to the first useful answer, share accuracy, utilization, wasted work, prediction error, and waiting
+  time as median, 99 % quantile and maximum, for each project, size and kind of submitter.
+- Results are given with their spread over at least 20 seeds.
+- One case must always hold: a large job of the precious project starts within the bound of section 6.3, however long
+  the queue of small jobs from others.
 
 Random numbers come from xoshiro256** seeded through splitmix64, wrapped in one place.
 
 ## 13. Stages
 
-1. **Guardian.** The service, hard caps, admission, two share levels, the contained group for agent commands, learned
-   peak memory with retries, the results file, and the commands `run`, `map`, `wait`, `list`, `peek` (counts and
-   scores only), `stop` and `kill`. Results record the computer, and absolute paths in arguments cause a warning.
-   Survival, simplicity and service torture tests.
-2. **Fast iteration.** `update` with trials, generations, comparisons between them in `peek`, `--input`,
-   checkpoints for long computations, backfilling.
-3. **Helpers.** Packages, SSH connection, helpers-first placement, helper test. Linux helpers and virtual machines, then
-   loans.
+1. **Guardian.** First the contained group (5.4) and the protection of desktop and agents (5.6), which help before any
+   experiment is changed. Then the service with its journal, hard caps, admission, two share levels, learned memory with
+   retries, the results file, and `run`, `map`, `wait`, `list`, `peek` (counts and scores only), `stop`, `resume` and
+   `kill`. Survival, containment, simplicity and service torture tests.
+2. **Fast iteration.** `update` with trials, generations, comparisons between them in `peek`, `--input`, checkpoints for
+   long computations, reservations.
+3. **Helpers.** Packages, SSH connection, leases, helpers-first placement, helper test. Linux helpers only.
 4. **Visibility.** Terminal timeline, `move` and `share`, then `batch-view` with interventions and what-if.
-5. **Elasticity.** Control file, changing grants, `batch-worker`, lending reserved cores, several GPU jobs at once,
-   native macOS helpers.
-6. **Learning.** Speed-up and memory curves, better predictions, and the predicted range in `peek`, valid under repeated
-   looks.
+5. **Elasticity.** Control file, changing grants, `batch-worker`, lending reserved cores, several GPU jobs at once.
+6. **Learning.** Speed-up and memory curves, better predictions, and the predicted range in `peek`.
 
-`batch-core` is pure from stage 1. A resource limit on a systemd slice can give part of stage 1 before any code exists.
+[LATER.md](LATER.md) can follow stage 3 when a suitable Mac is at hand. `batch-core` is pure from stage 1. A resource
+limit on a systemd slice can give part of stage 1 before any code exists.
 
 ## 14. Open questions
 
@@ -688,5 +813,8 @@ To find out:
 
 - **Name.** `batch` is already a command on many Linux systems, from the `at` package.
 - Which existing experiment is converted first, for the simplicity test.
-- Whether big jobs on a large Mac need its GPU. If so, native macOS helpers move before stage 5.
+- **The statistics of `peek`.** Which method gives a range that stays valid under repeated looks, counts unfinished and
+  failed items as unknown, and is still narrow enough to be useful.
+- Whether half of a project's share is right for its newest experiment (6.3).
+- Whether a limit on the rate of submissions is needed as well as one on their number.
 - Good starting values for the first memory cap, the contained group's budget and the disk reserve.

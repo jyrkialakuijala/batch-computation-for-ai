@@ -32,6 +32,7 @@ batch wait generate --done 50                         # return when 50 items are
 batch peek generate                                   # look at the results so far
 batch update --rerun generate target/release/generate # compare a new version on the same items
 batch stop generate --reason "no longer relevant"     # stop, and keep the results
+batch resume generate                                 # continue after all
 ```
 
 ## Documents
@@ -39,7 +40,9 @@ batch stop generate --reason "no longer relevant"     # stop, and keep the resul
 | Document | Read it for |
 |---|---|
 | [INTRODUCTION.md](INTRODUCTION.md) | Why this exists, what it is not, and what makes it hard |
-| [DESIGN.md](DESIGN.md) | How it will work, the order of building it, and the open questions |
+| [DESIGN.md](DESIGN.md) | How it will work, what exists already, the order of building it, and the open questions |
+| [LATER.md](LATER.md) | Macs, and borrowing a computer from a local AI model |
+| [docs/](docs/review-2026-12-24-disposition.md) | What a review with 25 expert viewpoints found, and what was done about it |
 
 ## Plan
 
