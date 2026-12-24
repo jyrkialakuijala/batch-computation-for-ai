@@ -42,10 +42,11 @@ batch resume generate                                 # continue after all
 | [INTRODUCTION.md](INTRODUCTION.md) | Why this exists, what it is not, and what makes it hard |
 | [DESIGN.md](DESIGN.md) | How it will work, what exists already, the order of building it, and the open questions |
 | [LATER.md](LATER.md) | Macs, and borrowing a computer from a local AI model |
-| [docs/](docs/review-2026-12-24-disposition.md) | What a review with 25 expert viewpoints found, and what was done about it |
+| Reviews [1](docs/review-2026-12-24-disposition.md) and [2](docs/review-2026-12-24-b-disposition.md) | What 25 and 30 expert viewpoints found, and what was done about it |
 
 ## Plan
 
+0. **Baseline:** stock systemd settings by hand, to learn how much they already solve
 1. **Guardian:** the service, memory caps, project shares, and the basic commands
 2. **Fast iteration:** replacing programs, comparing versions, checkpoints
 3. **Helpers:** other computers, over SSH

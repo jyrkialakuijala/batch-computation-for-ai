@@ -1,7 +1,9 @@
 # Later: Macs and borrowed computers
 
 This extends section 9 of [DESIGN.md](DESIGN.md). It is kept apart because nothing in the first three stages depends on
-it. Order: Linux in a virtual machine on a Mac, then loans, then native macOS for GPU work.
+it. The native way also changes rules in `batch-core`: without hard caps, admission needs wider margins, and "killed
+for measured memory" becomes a cause of its own. Order: Linux in a virtual machine on a Mac, then loans, then native
+macOS for GPU work.
 
 ## 1. Macs
 

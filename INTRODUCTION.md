@@ -21,8 +21,8 @@ memory, and collects the results in one table. To report a result, the program p
 ## A job can fail, but it fails alone
 
 Every job has a memory cap that the kernel enforces, and all the caps together fit in the machine. Even if every job
-goes wrong at once, the desktop and the agents keep running. Some cores and memory are always set aside for the person
-at the keyboard. Work that fits on a helper goes there first, which leaves this computer free for you and its GPU.
+runs out of memory at once, the desktop and the agents keep running. Some cores and memory are always set aside for the
+person at the keyboard. Work that fits on a helper goes there first, which leaves this computer and its GPU free.
 
 ## The newest question comes first
 
